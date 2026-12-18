@@ -124,20 +124,21 @@ _picker_load() {
 }
 
 # =============================================================================
-# § _picker_fallback TITLE ROWS_FILE POLL_FN
+# § _picker_fallback TITLE ROWS_FILE POLL_FN SINGLE ORDER
 #
 #   Non-interactive version: waits for the producer, prints a numbered list,
 #   and reads the chosen numbers from stdin.
 # =============================================================================
 _picker_fallback() {
-    local title=$1 file=$2 poll=$3 ans num
+    local title=$1 file=$2 poll=$3 single=$4 order=$5 ans num
     local -i i
 
     if [[ -n $poll ]]; then
         "$poll"
         while (( PICKER_BUSY )); do sleep 0.2; "$poll"; done
     fi
-    _picker_load "$file" '' name
+    (( single )) || order=name
+    _picker_load "$file" '' "$order"
 
     printf '\n%s\n' "$title"
     for (( i=0; i<${#_PK_ID[@]}; i++ )); do
@@ -145,6 +146,16 @@ _picker_fallback() {
     done
     if (( ${#_PK_ID[@]} == 0 )); then
         printf '  (nothing found)\n'; PICKER_CANCELLED=1; return 0
+    fi
+    if (( single )); then
+        printf 'Enter a number or leave blank to cancel: '
+        read -r num || num=''
+        if [[ $num =~ ^[1-9][0-9]*$ ]] && (( num <= ${#_PK_ID[@]} )); then
+            PICKER_RESULT=("${_PK_ID[num-1]}")
+        else
+            PICKER_CANCELLED=1
+        fi
+        return 0
     fi
     printf 'Enter numbers (e.g. "1 3"), "a" for all, blank to cancel: '
     read -r ans || ans=''
@@ -170,6 +181,7 @@ _picker_fallback() {
 #     ROWS_FILE  tab-separated rows (format in the file header); may be
 #                appended to while the picker is open
 #   Options:
+#     --single           Enter selects one highlighted row, no checkboxes
 #     --hint TEXT        description shown beside the title
 #     --verb TEXT        what Enter does, e.g. "uninstall"   (default "select")
 #     --unit TEXT        noun for the count, e.g. "apps"     (default "items")
@@ -199,8 +211,10 @@ _picker_fallback() {
 # =============================================================================
 ui_picker() {
     local hint='' verb='select' unit='items' preselect=none order=name poll=''
+    local -i single=0
     while [[ ${1:-} == --* ]]; do
         case $1 in
+            --single)    single=1; shift; continue ;;
             --hint)      hint=$2 ;;
             --verb)      verb=$2 ;;
             --unit)      unit=$2 ;;
@@ -211,12 +225,13 @@ ui_picker() {
         esac
         shift 2
     done
-    local title=$1 file=$2
+    local title=$1 file=$2 filter_verb=keep
+    (( single )) && filter_verb=$verb
     PICKER_RESULT=() PICKER_CANCELLED=0
     PICKER_BUSY=0 PICKER_DONE=0 PICKER_TOTAL=0 PICKER_NOTE=''
 
     if [[ ! -t 0 || ! -t 1 ]]; then
-        _picker_fallback "$title" "$file" "$poll"
+        _picker_fallback "$title" "$file" "$poll" "$single" "$order"
         return 0
     fi
 
@@ -231,7 +246,7 @@ ui_picker() {
     _pk_reload() {
         _picker_load "$file" "$filter" "$order"
         n=${#_PK_ID[@]}; all_n=${#_PK_ALL_ID[@]}
-        for (( i=0; i<all_n; i++ )); do
+        for (( i=0; !single && i<all_n; i++ )); do
             [[ $known == *"$nl${_PK_ALL_ID[i]}$nl"* ]] && continue
             known+="${_PK_ALL_ID[i]}$nl"
             [[ $preselect == all && ${_PK_ALL_FLAG[i]} != review ]] && ticked+="${_PK_ALL_ID[i]}$nl"
@@ -245,6 +260,7 @@ ui_picker() {
     # ── count the ticked rows and add up their sizes ─────────────────────────
     _pk_totals() {
         ticked_n=0 ticked_kb=0
+        (( single )) && return 0
         for (( i=0; i<all_n; i++ )); do
             [[ $ticked == *"$nl${_PK_ALL_ID[i]}$nl"* ]] || continue
             (( ticked_n++ ))
@@ -274,6 +290,8 @@ ui_picker() {
         note_w=$(( UI_COLS - 48 )); (( note_w < 8 )) && note_w=8
 
         # header: title · producer status · key help
+        local noun=$unit
+        if (( single && all_n == 1 )); then noun=${unit%s}; fi
         frame_txt="  ${ACCENT}${BOLD}${title}${NC}  ${DIM}${hint}${NC}"$'\033[K\n'
         if (( PICKER_BUSY )); then
             ui_spin "$frame"; line="  $REPLY "
@@ -283,12 +301,14 @@ ui_picker() {
             fi
             line+="${DIM}${PICKER_NOTE:0:note_w}${NC}"
         else
-            line="  ${BGRN}✓${NC} ${all_n} ${unit}"
+            line="  ${BGRN}✓${NC} ${all_n} ${noun}"
             [[ -n $PICKER_NOTE ]] && line+="  ${DIM}${PICKER_NOTE:0:note_w}${NC}"
         fi
         frame_txt+="$line"$'\033[K\n'
         if (( filtering )); then
-            frame_txt+="  ${BYLW}filter:${NC} ${filter}${REV} ${NC}  ${DIM}type to narrow · Enter keep · Esc clear${NC}"$'\033[K\n'
+            frame_txt+="  ${BYLW}filter:${NC} ${filter}${REV} ${NC}  ${DIM}type to narrow · Enter $filter_verb · Esc clear${NC}"$'\033[K\n'
+        elif (( single )); then
+            frame_txt+="  ${DIM}↑↓ move · / filter · s sort (${order}) · Enter ${verb} · q back${NC}"$'\033[K\n'
         else
             frame_txt+="  ${DIM}↑↓ move · space tick · a all · / filter · s sort (${order}) · Enter ${verb} · q back${NC}"$'\033[K\n'
         fi
@@ -300,7 +320,8 @@ ui_picker() {
                 (( i == 0 )) && { (( PICKER_BUSY )) && line="    ${DIM}looking…${NC}" || line="    ${DIM}nothing to show${NC}"; } || line=''
                 frame_txt+="$line"$'\033[K\n'; continue
             fi
-            if [[ $ticked == *"$nl${_PK_ID[i]}$nl"* ]]; then box="${BGRN}[✓]${NC}"; else box="${GRY}[ ]${NC}"; fi
+            if (( single )); then box=''
+            elif [[ $ticked == *"$nl${_PK_ID[i]}$nl"* ]]; then box="${BGRN}[✓]${NC}"; else box="${GRY}[ ]${NC}"; fi
             printf -v lbl '%-*s' "$lw" "${_PK_LABEL[i]:0:lw}"
             printf -v size_col '%9s' "${_PK_SIZE[i]}"
             det=${_PK_DETAIL[i]:0:room}
@@ -315,8 +336,8 @@ ui_picker() {
 
         # footer
         line="  ${DIM}"
-        if [[ -n $filter ]]; then line+="${n} of ${all_n} ${unit} shown"; else line+="${all_n} ${unit}"; fi
-        line+=" · ${NC}${BOLD}${ticked_n} ticked${NC}"
+        if [[ -n $filter ]]; then line+="${n} of ${all_n} ${noun} shown"; else line+="${all_n} ${noun}"; fi
+        (( single )) || line+=" · ${NC}${BOLD}${ticked_n} ticked${NC}"
         (( ticked_kb > 0 )) && line+="${DIM} · $(human_size "$ticked_kb")${NC}"
         (( n > rows )) && line+="${DIM}   rows $(( top + 1 ))-$(( top + rows > n ? n : top + rows ))${NC}"
         [[ -n $filter && $filtering -eq 0 ]] && line+="   ${BYLW}filter:${NC} ${filter}"
@@ -359,7 +380,7 @@ ui_picker() {
             # ── filter mode: printable keys edit the filter ──────────────────
             if (( filtering )); then
                 case $key in
-                    ENTER)     filtering=0; continue ;;
+                    ENTER)     filtering=0; (( single )) || continue ;;  # open the match directly
                     ESC)       filtering=0; filter=''; cur_id=''; _pk_reload; continue ;;
                     BACKSPACE) filter=${filter%?}; cur_id=''; _pk_reload; continue ;;
                     SPACE)     filter+=' '; cur_id=''; _pk_reload; continue ;;
@@ -375,8 +396,9 @@ ui_picker() {
                 PGDN)    (( cur += rows )); (( cur > n - 1 )) && cur=$(( n > 0 ? n - 1 : 0 )) ;;
                 HOME|g)  cur=0 ;;
                 END|G)   cur=$(( n > 0 ? n - 1 : 0 )) ;;
-                SPACE)   (( n > 0 )) && { _pk_toggle "${_PK_ID[cur]}"; _pk_totals; } ;;
+                SPACE)   (( !single && n > 0 )) && { _pk_toggle "${_PK_ID[cur]}"; _pk_totals; } ;;
                 a|A)     # all shown rows ticked → untick them; otherwise tick them
+                    (( single )) && continue
                     local -i every=1
                     for (( i=0; i<n; i++ )); do [[ $ticked == *"$nl${_PK_ID[i]}$nl"* ]] || { every=0; break; }; done
                     for (( i=0; i<n; i++ )); do
@@ -404,7 +426,9 @@ ui_picker() {
     done
 
     # ── collect the result ───────────────────────────────────────────────────
-    if (( ! PICKER_CANCELLED )); then
+    if (( ! PICKER_CANCELLED && single )); then
+        PICKER_RESULT=("${_PK_ID[cur]}")
+    elif (( ! PICKER_CANCELLED )); then
         for (( i=0; i<all_n; i++ )); do
             [[ $ticked == *"$nl${_PK_ALL_ID[i]}$nl"* ]] && PICKER_RESULT+=("${_PK_ALL_ID[i]}")
         done

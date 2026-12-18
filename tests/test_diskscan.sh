@@ -238,3 +238,159 @@ test_status_line_sizes_match_the_slower_formatter() {
         assert "size text for $kb KB: fast [$REPLY], reference [$(_dm_fmt "$kb")]" test "$REPLY" = "$(_dm_fmt "$kb")"
     done
 }
+
+test_disk_map_explorer_includes_hidden_tiles_and_large_files() {
+    local i rows
+    DM_DIR="$TEST_TMP/map"; mkdir -p "$DM_DIR"
+    for (( i=1; i<=18; i++ )); do
+        mkdir "$HOME/folder $i"
+        echo data > "$HOME/folder $i/item"
+    done
+    dd if=/dev/zero of="$HOME/VM disk.raw" bs=1024 count=1536 2>/dev/null
+    dd if=/dev/zero of="$HOME/VM disk.raw" bs=1024 seek=500000 count=1 conv=notrunc 2>/dev/null
+    ln -s "$TEST_TMP" "$HOME/link"
+    _dm_scan "$HOME"
+    assert "the sparse file is shown by name" grep -Fq 'VM disk.raw' "$DM_DIR/render.tsv"
+    assert "allocated space counted once" test "$DM_ROOT_KB" = "$(du_kb "$HOME")"
+    rows=$(_dm_rows "$HOME" folders)
+    assert "open includes all 18 folders, even those grouped together" test "$(grep -c 'folder ' <<< "$rows")" -eq 18
+    refute "files are never offered for navigation" grep -q 'VM disk' <<< "$rows"
+    rows=$(_dm_rows "$HOME" finder)
+    assert "Finder can reveal a large file" grep -Fq "$HOME/VM disk.raw" <<< "$rows"
+    refute "symlinks are not destinations" grep -q '/link' <<< "$rows"
+    assert "an exact path survives the picker" test "$(printf '%s\n' "$rows" | cut -f1 | grep 'VM disk')" = "$HOME/VM disk.raw"
+}
+
+test_disk_map_owners_partition_the_full_scan() {
+    local owners paths
+    DM_DIR="$TEST_TMP/map"; mkdir "$DM_DIR"
+    DM_LISTING="$DM_DIR/listing"
+    printf '%s\n' "500	$HOME/Library" "300	$HOME/Library/Caches" "150	$HOME/Library/Developer" \
+        "50	$HOME/.npm" "40	$HOME/.npm/_cacache" "30	$HOME/.npm-backup" "600	$HOME" > "$DM_LISTING"
+    owners=$(_dm_rows "$HOME" owners)
+    assert "owners add up to the folder once" test "$(awk -F'\t' '{s+=$4} END {print s}' <<< "$owners")" = 600
+    assert "npm keeps its own and inherited bytes only" test "$(awk -F'\t' '$1=="npm" {print $4}' <<< "$owners")" = 50
+    assert "a nested owner overrides its parent" test "$(awk -F'\t' '$1=="App caches" {print $4}' <<< "$owners")" = 300
+    paths=$(_dm_rows "$HOME" paths npm)
+    assert "owner details reconcile to its total" test "$(awk -F'\t' '{s+=$4} END {print s}' <<< "$paths")" = 50
+    refute "similar names are unrelated" grep -q 'npm-backup' <<< "$paths"
+}
+
+test_disk_map_marks_incomplete_scans_and_remembers_on_return() {
+    DM_DIR="$TEST_TMP/map"; mkdir -p "$DM_DIR" "$HOME/locked" "$HOME/ok"
+    echo x > "$HOME/ok/item"
+    cat > "$TEST_TMP/bin/du" <<'STUB'
+#!/bin/bash
+for last; do :; done
+[[ ${last##*/} == locked ]] && exit 1
+exec /usr/bin/du "$@"
+STUB
+    chmod +x "$TEST_TMP/bin/du"
+    _dm_scan "$HOME"
+    _dm_scan "$HOME/ok"
+    _dm_scan "$HOME"
+    local frame; frame=$(_dm_frame "$HOME" 0)
+    assert "the cached map warns about missing data" grep -qi 'partial' <<< "$frame"
+    assert "the folder picker identifies the affected folder" grep -q 'locked.*partial' <<< "$(_dm_rows "$HOME" folders)"
+    assert "readable data is retained" grep -q 'ok' <<< "$frame"
+    refute "the gap cannot be attributed to system files" grep -q 'system & apps' <<< "$frame"
+}
+
+test_disk_map_project_cleanup_requires_evidence_and_rechecks_it() {
+    local app="$HOME/Projects/app" fake="$HOME/Projects/notes"
+    DM_DIR="$TEST_TMP/map"; mkdir -p "$DM_DIR" "$app/.next" "$fake/.next"
+    git -C "$app" init -q
+    touch "$app/package.json"; echo .next > "$app/.gitignore"
+    _dm_scan_projects
+    assert "recognized build output is listed" grep -Fxq "$app/.next" "$DM_DIR/list_projects"
+    refute "a lookalike is kept" grep -Fxq "$fake/.next" "$DM_DIR/list_projects"
+    _dm_status "$fake/.next"
+    assert "a name alone cannot mark personal data safe" test "$REPLY" = -
+    local stamp; stamp=$(_dm_stamp "$app/.next")
+    rm "$app/package.json"
+    refute "the project marker must still exist" _dm_apply projects "$app/.next" "$stamp"
+    assert "a changed project is kept" test -d "$app/.next"
+    assert "unrelated folders survive" test -d "$fake/.next"
+}
+
+test_disk_map_never_preselects_trash_or_project_output() {
+    local table; table=$(_dm_recs_table)
+    assert "Trash needs review" grep -q '^trash|review|' <<< "$table"
+    assert "project output needs review" grep -q '^projects|review|' <<< "$table"
+}
+
+test_disk_map_keyboard_filters_and_opens_one_folder() {
+    local out
+    mkdir "$HOME/Big" "$HOME/Smaller"
+    printf '2048\t%s/Big\n1024\t%s/Smaller\n3072\t%s\n' "$HOME" "$HOME" "$HOME" > "$TEST_TMP/map"
+    out=$(run_on_terminal 1 $'a /small\n' '
+        DM_DIR=$TEST_TMP DM_LISTING=$TEST_TMP/map
+        ui_keys_lost() { (( SECONDS > 4 )); }
+        _dm_explore "$HOME" o
+        echo "chosen=$DM_DEST"')
+    assert "single mode offers filtering" grep -q '/ filter' <<< "$out"
+    refute "no checkboxes in navigation" grep -q 'space tick' <<< "$out"
+    assert "one filtered folder opens" grep -Fq "chosen=$HOME/Smaller" <<< "$out"
+}
+
+test_disk_map_owner_drilldown_only_reveals_exact_path() {
+    DM_DIR=$TEST_TMP DM_LISTING=$TEST_TMP/map
+    mkdir -p "$HOME/Library/Caches" "$HOME/My files"
+    printf '2000\t%s/Library\n2000\t%s/Library/Caches\n10\t%s/My files\n2010\t%s\n' \
+        "$HOME" "$HOME" "$HOME" "$HOME" > "$DM_LISTING"
+    make_stub open
+    _dm_explore "$HOME" a <<< $'1\n1' > /dev/null
+    assert "reveals the largest owner's folder" grep -Fxq "open -R $HOME/Library/Caches" "$TEST_TMP/calls.log"
+    _dm_explore "$HOME" f <<< '2' > /dev/null
+    assert "reveals a folder with spaces" grep -Fxq "open -R $HOME/My files" "$TEST_TMP/calls.log"
+    _dm_explore "$HOME" f <<< '' > /dev/null
+    assert "cancelling does nothing" test "$(wc -l < "$TEST_TMP/calls.log")" -eq 2
+}
+
+test_disk_map_refuses_a_redirected_parent_and_tracked_files() {
+    local app="$HOME/Projects/app"
+    mkdir -p "$app/.next"
+    git -C "$app" init -q
+    touch "$app/package.json" "$app/.next/keep"
+    echo .next > "$app/.gitignore"
+    git -C "$app" add -f -- .next/keep
+    refute "tracked output is protected" _dm_project_candidate "$app/.next"
+    mv "$app" "$TEST_TMP/elsewhere"
+    ln -s "$TEST_TMP/elsewhere" "$app"
+    refute "a symlinked parent is rejected" _dm_under_home "$app/.next"
+    refute "parent traversal is rejected" _dm_under_home "$HOME/Projects/../Documents"
+    refute "a sibling home is rejected" _dm_under_home "${HOME}2"
+}
+
+test_disk_map_home_owners_include_apps_inside_library() {
+    local owners base="$HOME/Library" mode
+    DM_DIR="$TEST_TMP/map"
+    mkdir -p "$DM_DIR" "$base/Containers/com.docker.docker/Data" "$base/Caches/Homebrew" "$base/Caches/Other"
+    echo x > "$base/Containers/com.docker.docker/Data/VM.raw"
+    echo y > "$base/Caches/Homebrew/archive"
+    echo z > "$base/Caches/Other/data"
+    for mode in 1 0; do
+        DU_SPLIT_SECS=$mode
+        rm -f "$DM_DIR"/du_*
+        _dm_scan "$HOME"
+        owners=$(_dm_rows "$HOME" owners)
+        assert "Docker is visible from home" grep -q '^Docker Desktop' <<< "$owners"
+        assert "Homebrew has its own total" grep -q '^Homebrew' <<< "$owners"
+        assert "only other caches remain" test "$(awk -F'\t' '$1=="App caches" {print $4}' <<< "$owners")" = "$(du_kb "$base/Caches/Other")"
+        assert "the extra level never inflates the map" test "$DM_ROOT_KB" = "$(du_kb "$HOME")"
+    done
+}
+
+test_disk_map_volume_gap_uses_the_current_folder_volume() {
+    DM_DIR=$TEST_TMP
+    : > "$DM_DIR/render.tsv"
+    DM_ROOT_KB=1024
+    make_stub df $'header\n/dev/test 10000 4096 1000 80% /test'
+    local out; out=$(_dm_frame "$HOME" 0)
+    assert "reads the mapped volume" grep -Fq "df -kP $HOME" "$TEST_TMP/calls.log"
+    assert "uses volume used, excluding other APFS volumes" grep -q '3 MB outside map' <<< "$out"
+    DM_PARTIAL='partial scan (stopped)'
+    out=$(_dm_frame "$HOME" 0)
+    assert "the stopped scan stays labelled" grep -Fq "$DM_PARTIAL" <<< "$out"
+    refute "no gap inferred after cancellation" grep -q 'outside map' <<< "$out"
+}
