@@ -57,14 +57,21 @@ declare -ri DU_SPLIT_MAX_KIDS=300
 declare -r DU_PRESPLIT_RE='^(Library|Desktop|Documents|Developer|[Pp]rojects|[Cc]ode|[Dd]ev|[Rr]epos|src|[Ww]orkspace)$'
 
 # =============================================================================
-# § du_loose_kb DIR
+# § du_loose_kb DIR [LIST]
 #
-#   Outputs:
-#     KB used by the files (not folders) directly inside DIR.
+#   Measure direct files once. Optionally keep the large ones in the map
+#   snapshot. Small files remain part of the unlabelled "files" tile.
 # =============================================================================
 du_loose_kb() {
-    find "$1" -mindepth 1 -maxdepth 1 ! -type d -exec du -sk {} + 2>/dev/null \
-        | awk '{ s += $1 } END { print s + 0 }'
+    local list=${2:-}
+    find "$1" -mindepth 1 -maxdepth 1 ! -type d -exec du -sk {} + 2>/dev/null |
+        awk -F'\t' -v list="$list" '
+            $1 ~ /^[0-9]+$/ {
+                s += $1
+                if (list != "" && $1 >= 1024 && NF == 2 && $2 !~ /[[:cntrl:]]/)
+                    printf "%.0f\t%s\t0\tfile\n", $1, $2 > list
+            }
+            END { printf "%.0f\n", s }'
 }
 
 # =============================================================================
@@ -86,12 +93,15 @@ _du_scan_split() {
     # each of those (see "process substitution" in lib/core.sh).
     for kid in "$path"/* "$path"/.[!.]* "$path"/..?*; do
         [[ -d $kid && ! -L $kid ]] || continue        # real folders only
+        [[ $kid == *[[:cntrl:]]* ]] && return 1  # cannot put this name on a line-based queue
         kids+=("$kid")
         (( ++n > DU_SPLIT_MAX_KIDS )) && return 1
     done
     (( n == 0 )) && return 1
 
-    printf '%d\t%s\n' "$(du_loose_kb "$path")" "$path" >> "$work/out/w$2"
+    local kb
+    kb=$(du_loose_kb "$path") || printf '%s\n' "$path" >> "$work/issues"
+    printf '%d\t%s\n' "$kb" "$path" >> "$work/out/w$2"
     # One short append per job: each is written whole, so a worker reading the
     # queue never sees half a line.
     for kid in "${kids[@]}"; do printf '%d\t%s\n' "$(( depth + 1 ))" "$kid" >> "$work/queue"; done
@@ -111,7 +121,7 @@ _du_scan_split() {
 _du_scan_job() {
     local work=$1 k=$2 path=$4 tmp="$1/tmp.$2" kb
     local -i depth=$3 levels=0 rc=0 pid dog
-    (( depth == 1 )) && levels=1
+    if (( depth == 1 )) || [[ ${path%/*} == "$_DU_DETAIL" ]]; then levels=1; fi
 
     if (( depth < _DU_DEPTH )); then
         if (( _DU_SECS == 0 )); then
@@ -129,12 +139,14 @@ _du_scan_job() {
                 printf '%s\n' "$path" >> "$work/fin"
                 return 0
             fi
-            du -k -d "$levels" "$path" > "$tmp" 2>/dev/null      # cannot be split: run to the end
+            du -k -d "$levels" "$path" > "$tmp" 2>/dev/null; rc=$?
         fi
     else
-        du -k -d "$levels" "$path" > "$tmp" 2>/dev/null
+        du -k -d "$levels" "$path" > "$tmp" 2>/dev/null; rc=$?
     fi
 
+    # A nonzero du can still give useful subtotals. Keep them, with a warning.
+    (( rc == 0 )) || printf '%s\n' "$path" >> "$work/issues"
     if (( levels == 0 )); then
         kb=''; IFS=$'\t' read -r kb _ < "$tmp"
         printf '%d\t%s\n' "${kb:-0}" "$path" >> "$work/out/w$k"
@@ -143,7 +155,9 @@ _du_scan_job() {
         # du lists the sub-folders, then PATH with everything in it. Results
         # are "KB that belongs to this path alone", so PATH keeps only what
         # its sub-folders do not already account for (its own files).
-        awk -F'\t' -v self="$path" -v latest="$work/latest" '
+        DU_SELF="$path" awk -F'\t' -v latest="$work/latest" '
+            BEGIN { self = ENVIRON["DU_SELF"] }
+            NF != 2 || $1 !~ /^[0-9]+$/ || $2 ~ /[[:cntrl:]]/ { next }
             $2 == self { total = $1; next }
             { print; sum += $1 }
             END { printf "%d\t%s\n", (total > sum ? total - sum : 0), self
@@ -195,25 +209,29 @@ _du_scan_worker() {
 }
 
 # =============================================================================
-# § du_scan_start ROOT WORK
+# § du_scan_start ROOT WORK [DETAIL]
 #
 #   Starts measuring ROOT in the background and returns at once.
 #
 #   Arguments:
 #     ROOT  the folder to measure
 #     WORK  an empty folder for the scan's working files
+#     DETAIL  optional child whose grandchildren should also be listed
 #   Globals:
 #     reads  DM_JOBS, DU_SPLIT_SECS, DU_SPLIT_DEPTH
 #     writes DU_SCAN_PIDS
 # =============================================================================
 du_scan_start() {
     local root=${1%/} work=$2 d
+    local _DU_DETAIL=${3:-}  # inherited by the worker subshells
     local -i jobs k
 
     _DU_SECS=${DU_SPLIT_SECS:-1};   [[ $_DU_SECS  =~ ^[0-9]+$ ]] || _DU_SECS=1
     _DU_DEPTH=${DU_SPLIT_DEPTH:-6}; [[ $_DU_DEPTH =~ ^[0-9]+$ ]] || _DU_DEPTH=6
 
     mkdir -p "$work/out" "$work/claim"
+    printf '%s\n' "$_DU_DETAIL" > "$work/detail"
+    : > "$work/issues"
     : > "$work/queue"; : > "$work/fin"; : > "$work/out/w0"
     rm -f "$work/stop" "$work/latest"
 
@@ -221,6 +239,10 @@ du_scan_start() {
     : > "$work/queue.rest"
     for d in "$root"/* "$root"/.[!.]* "$root"/..?*; do
         [[ -d $d && ! -L $d ]] || continue            # real folders only
+        if [[ $d == *[[:cntrl:]]* ]]; then
+            printf '%s\n' "$root" >> "$work/issues"
+            continue
+        fi
         if [[ ${d##*/} =~ $DU_PRESPLIT_RE ]] && _du_scan_split "$work" 0 1 "$d"; then
             continue
         fi
@@ -299,6 +321,7 @@ du_scan_stop() {
 #   Adds the results up into a du-style listing. Works at any moment: during
 #   the scan it gives the sizes known so far.
 #
+#   When DETAIL was supplied at startup, include one extra level there.
 #   Arguments:
 #     ROOT      the folder that was scanned
 #     WORK      its working folder
@@ -310,14 +333,16 @@ du_scan_stop() {
 #     unfinished jobs - its size is still growing.
 # =============================================================================
 du_scan_merge() {
-    local root=${1%/} work=$2
-    awk -F'\t' -v root="$root" -v fileskb="${3:-0}" -v qf="$work/queue" -v ff="$work/fin" '
+    local root=${1%/} work=$2 detail=''
+    [[ -s $work/detail ]] && IFS= read -r detail < "$work/detail"
+    DU_DETAIL="$detail" DU_ROOT="$root" awk -F'\t' -v fileskb="${3:-0}" -v qf="$work/queue" -v ff="$work/fin" '
         # the folder of ROOT that path p lies in
         function top(p,   r, i) {
             r = substr(p, length(root) + 2); i = index(r, "/")
             return root "/" (i ? substr(r, 1, i - 1) : r)
         }
         BEGIN {
+            root = ENVIRON["DU_ROOT"]
             while ((getline line < qf) > 0) { sub(/^[0-9]+\t/, "", line); QUEUED[top(line)]++ }
             close(qf)
             while ((getline line < ff) > 0) FINISHED[top(line)]++
@@ -329,6 +354,7 @@ du_scan_merge() {
             t = root "/" seg[1]
             OUT[t] += kb; total += kb
             if (n >= 2) OUT[t "/" seg[2]] += kb
+            if (n >= 3 && t == ENVIRON["DU_DETAIL"]) OUT[t "/" seg[2] "/" seg[3]] += kb
         }
         END {
             for (p in OUT) printf "%d\t%s\t%d\n", OUT[p], p, (QUEUED[p] > FINISHED[p])

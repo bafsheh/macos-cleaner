@@ -8,6 +8,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- **Disk map** now shows large files and groups usage by app and tool. Press
+  `a` to inspect owners, `o` to search all measured folders or `f` to reveal an
+  item in Finder. The header flags partial scans and compares mapped space with
+  the current volume.
+- **Disk map discovery** searches project trees beyond six levels, checks Rust,
+  Python and JavaScript markers and lists individual app caches. Press `d` to
+  inspect shared storage, developer tools, backups, models and virtual machines.
+- **Disk map cleanup** previews exact targets, rechecks identities and moves
+  ordinary folders to Trash. Emptying the home Trash is a separate action.
+  Docker, Go and unavailable simulator cleanup use scoped tool commands with
+  typed confirmation. Full wipes and broad deletion actions are no longer
+  offered through the map.
 - **Uninstall ▸ Apps: a live list of every app on the Mac.** The list opens at once and fills in
   while a background scan runs: each app appears as soon as it is found, its size replaces `…` once
   measured (several apps at a time), and a progress bar covers the whole list. Scroll, filter with
